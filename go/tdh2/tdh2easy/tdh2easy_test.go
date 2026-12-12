@@ -2,6 +2,7 @@ package tdh2easy
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -594,4 +595,89 @@ func FuzzCiphertextUnmarshal(f *testing.F) {
 			t.Errorf("c1.tdh2Ctxt=%v data1=%v c2.tdh2Ctxt=%v data2=%v", c1.tdh2Ctxt, data1, c2.tdh2Ctxt, data2)
 		}
 	})
+}
+
+// TestRemoteSharesWithoutSymmetricCiphertext shows that decryption shares depend only on
+// the TDH2 ciphertext of the symmetric key, so the symmetric ciphertext of a large
+// message never has to leave the client.
+func TestRemoteSharesWithoutSymmetricCiphertext(t *testing.T) {
+	k := 3
+	n := 5
+	_, pk, shares, err := GenerateKeys(k, n)
+	if err != nil {
+		t.Fatalf("GenerateKeys: %v", err)
+	}
+	msg := make([]byte, 8<<20)
+	if _, err := rand.Read(msg); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	c, err := Encrypt(pk, msg)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	full, err := c.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	// client: drop the symmetric part from the wire format
+	var raw ciphertextRaw
+	if err := json.Unmarshal(full, &raw); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	request, err := json.Marshal(&ciphertextRaw{TDH2Ctxt: raw.TDH2Ctxt})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if len(request) > 1024 {
+		t.Errorf("request size=%v, want at most 1024", len(request))
+	}
+	t.Logf("full ciphertext=%vB, request=%vB", len(full), len(request))
+
+	// nodes: verify the key-only ciphertext and return decryption shares
+	responses := [][]byte{}
+	for _, s := range shares[:k] {
+		var keyOnly Ciphertext
+		if err := keyOnly.UnmarshalVerify(request, pk); err != nil {
+			t.Fatalf("UnmarshalVerify: %v", err)
+		}
+		ds, err := Decrypt(&keyOnly, s)
+		if err != nil {
+			t.Fatalf("Decrypt: %v", err)
+		}
+		b, err := ds.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		responses = append(responses, b)
+	}
+
+	// client: verify the shares against the full ciphertext and decrypt locally
+	decShares := []*DecryptionShare{}
+	for _, b := range responses {
+		ds := &DecryptionShare{}
+		if err := ds.Unmarshal(b); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if err := VerifyShare(c, pk, ds); err != nil {
+			t.Fatalf("VerifyShare: %v", err)
+		}
+		decShares = append(decShares, ds)
+	}
+	got, err := Aggregate(c, decShares, n)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Errorf("decrypted message differs from the original")
+	}
+
+	// the key-only ciphertext alone does not yield the message
+	var keyOnly Ciphertext
+	if err := keyOnly.UnmarshalVerify(request, pk); err != nil {
+		t.Fatalf("UnmarshalVerify: %v", err)
+	}
+	if _, err := Aggregate(&keyOnly, decShares, n); err == nil {
+		t.Errorf("Aggregate on key-only ciphertext did not fail")
+	}
 }
